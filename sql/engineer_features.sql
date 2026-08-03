@@ -1,4 +1,4 @@
--- Drop the view if it already exists to allow clean updates
+-- Create a high-performance relational database view for engineered features
 DROP VIEW IF EXISTS v_engineered_icu_vitals;
 
 CREATE VIEW v_engineered_icu_vitals AS
@@ -7,29 +7,28 @@ WITH windowed_vitals AS (
         patient_id,
         hour_idx,
         HR,
+        O2Sat,
         Temp,
         SBP,
+        MAP,
+        DBP,
         Resp,
-        O2Sat,
+        Glucose,
+        Lactate,
         WBC,
         Age,
         Gender,
         ICULOS,
         SepsisLabel,
         
-        -- 1. Cardiovascular Volatility: Captures erratic heart rate swings over a 3-hour window
-        STRFTIME('%Y-%m-%d %H:%M:%S', 'now') AS engineered_at,
+        -- 1. Rolling 3-Hour Average Heart Rate per patient
         AVG(HR) OVER (
             PARTITION BY patient_id 
             ORDER BY hour_idx 
             ROWS BETWEEN 2 PRECEDING AND CURRENT ROW
         ) AS rolling_avg_hr_3h,
-        
-        -- Calculate rolling variation to spot early autonomic dysfunction
-        -- SQLite lacks an inline STDDEV function, so we write a robust variance proxy:
-        (HR - AVG(HR) OVER (PARTITION BY patient_id ORDER BY hour_idx ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)) AS hr_delta_from_avg,
 
-        -- 2. Thermoregulatory Trend: Compares current temp against a 4-hour rolling baseline to detect rapid onset fever
+        -- 2. Rolling 4-Hour Average Temperature per patient
         AVG(Temp) OVER (
             PARTITION BY patient_id 
             ORDER BY hour_idx 
@@ -42,23 +41,29 @@ SELECT
     patient_id,
     hour_idx,
     HR,
+    O2Sat,
     Temp,
     SBP,
+    MAP,
+    DBP,
     Resp,
-    O2Sat,
+    Glucose,
+    Lactate,
     WBC,
     Age,
     Gender,
     ICULOS,
     SepsisLabel,
-    rolling_avg_hr_3h,
-    ABS(hr_delta_from_avg) AS hr_volatility_3h,
-    (Temp - rolling_avg_temp_4h) AS temp_trend_4h,
-    
-    -- 3. Clinical Shock Index: Classic ICU marker for early systemic circulatory failure (HR / SBP)
-    -- Uses a CASE statement to elegantly avoid division-by-zero errors if blood pressure spikes down
+
+    -- 1. Heart Rate Volatility (3-Hour rolling absolute deviation from local mean)
+    ROUND(ABS(HR - rolling_avg_hr_3h), 2) AS hr_volatility_3h,
+
+    -- 2. Thermoregulatory Trend (4-Hour temperature delta against local mean)
+    ROUND(Temp - rolling_avg_temp_4h, 2) AS temp_trend_4h,
+
+    -- 3. Clinical Shock Index (HR / SBP) with safe divide protection
     CASE 
-        WHEN SBP > 0 THEN (HR / SBP)
+        WHEN SBP > 0 THEN ROUND(CAST(HR AS REAL) / SBP, 2)
         ELSE 0 
     END AS shock_index
 

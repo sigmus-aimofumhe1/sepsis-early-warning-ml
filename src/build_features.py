@@ -1,39 +1,45 @@
-# src/build_features.py
 import os
 import sqlite3
+import pandas as pd
 
 DB_PATH = os.path.join("data", "sepsis_hospital.db")
-SQL_SCRIPT_PATH = os.path.join("sql", "engineer_features.sql")
+SQL_FILE_PATH = os.path.join("sql", "engineer_features.sql")
 
-def compile_analytical_view():
-    print("Connecting to relational clinical data warehouse...")
+def build_feature_view():
     if not os.path.exists(DB_PATH):
-        print(f"Error: Database file not found at {DB_PATH}. Please run seed_db.py first.")
+        print(f"Error: Database file missing at '{DB_PATH}'. Please run 'python src/seed_db.py' first.")
         return
-        
+
+    if not os.path.exists(SQL_FILE_PATH):
+        print(f"Error: SQL file missing at '{SQL_FILE_PATH}'.")
+        return
+
+    print("Reading SQL window feature definitions...")
+    with open(SQL_FILE_PATH, "r") as f:
+        sql_script = f.read()
+
+    print("Connecting to database and compiling relational view...")
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     
-    print(f"Reading temporal feature logic from {SQL_SCRIPT_PATH}...")
-    with open(SQL_SCRIPT_PATH, "r") as f:
-        sql_script = f.read()
-        
-    try:
-        # Execute the multi-statement script to compile our database view
-        print("Compiling SQL Analytic Window View (v_engineered_icu_vitals)...")
-        cursor.executescript(sql_script)
-        conn.commit()
-        print("Success! SQL analytical feature layer compiled smoothly.")
-        
-        # Quick validation check: verify the view returns rows
-        cursor.execute("SELECT COUNT(*) FROM v_engineered_icu_vitals LIMIT 1;")
-        total_rows = cursor.fetchone()[0]
-        print(f"Validation Pass: View is active with {total_rows:,} processed clinical rows.")
-        
-    except sqlite3.Error as e:
-        print(f"SQL Execution Error occurred: {e}")
-    finally:
-        conn.close()
+    # Execute the SQL file statements
+    cursor.executescript(sql_script)
+    conn.commit()
+    print("SQL View 'v_engineered_icu_vitals' created successfully!")
+
+    # Quick validation check on the engineered view
+    print("\nVerifying engineered feature output (first 5 records)...")
+    sample_df = pd.read_sql_query("""
+        SELECT patient_id, hour_idx, HR, SBP, hr_volatility_3h, temp_trend_4h, shock_index, SepsisLabel 
+        FROM v_engineered_icu_vitals 
+        LIMIT 5;
+    """, conn)
+    
+    print("=" * 85)
+    print(sample_df.to_string(index=False))
+    print("=" * 85)
+
+    conn.close()
 
 if __name__ == "__main__":
-    compile_analytical_view()
+    build_feature_view()
