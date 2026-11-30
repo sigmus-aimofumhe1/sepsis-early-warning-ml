@@ -1,45 +1,41 @@
-import os
+"""Compile the SQL feature view and run a quick sanity check on it.
+
+Usage:
+    python src/build_features.py
+"""
+
 import sqlite3
+import sys
+from pathlib import Path
+
 import pandas as pd
 
-DB_PATH = os.path.join("data", "sepsis_hospital.db")
-SQL_FILE_PATH = os.path.join("sql", "engineer_features.sql")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from config import DB_PATH, SQL_FEATURES_PATH  # noqa: E402
 
-def build_feature_view():
-    if not os.path.exists(DB_PATH):
-        print(f"Error: Database file missing at '{DB_PATH}'. Please run 'python src/seed_db.py' first.")
-        return
+VIEW = "v_engineered_icu_vitals"
 
-    if not os.path.exists(SQL_FILE_PATH):
-        print(f"Error: SQL file missing at '{SQL_FILE_PATH}'.")
-        return
 
-    print("Reading SQL window feature definitions...")
-    with open(SQL_FILE_PATH, "r") as f:
-        sql_script = f.read()
+def build_feature_view(db_path: Path = DB_PATH, sql_path: Path = SQL_FEATURES_PATH) -> None:
+    if not Path(db_path).exists():
+        raise FileNotFoundError(f"Database missing at '{db_path}'. Run src/seed_db.py first.")
 
-    print("Connecting to database and compiling relational view...")
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    
-    # Execute the SQL file statements
-    cursor.executescript(sql_script)
+    conn = sqlite3.connect(db_path)
+    conn.executescript(Path(sql_path).read_text())
     conn.commit()
-    print("SQL View 'v_engineered_icu_vitals' created successfully!")
 
-    # Quick validation check on the engineered view
-    print("\nVerifying engineered feature output (first 5 records)...")
-    sample_df = pd.read_sql_query("""
-        SELECT patient_id, hour_idx, HR, SBP, hr_volatility_3h, temp_trend_4h, shock_index, SepsisLabel 
-        FROM v_engineered_icu_vitals 
-        LIMIT 5;
-    """, conn)
-    
-    print("=" * 85)
-    print(sample_df.to_string(index=False))
-    print("=" * 85)
-
+    n_cols = len(pd.read_sql_query(f"SELECT * FROM {VIEW} LIMIT 1", conn).columns)
+    sample = pd.read_sql_query(
+        f"""SELECT patient_id, hour_idx, HR, SBP, hr_volatility_3h, temp_trend_4h,
+                   shock_index, sirs_score, qsofa_vitals, SepsisLabel
+            FROM {VIEW} WHERE HR IS NOT NULL LIMIT 5""",
+        conn,
+    )
     conn.close()
+
+    print(f"View '{VIEW}' compiled with {n_cols} columns. Sample rows:")
+    print(sample.to_string(index=False))
+
 
 if __name__ == "__main__":
     build_feature_view()

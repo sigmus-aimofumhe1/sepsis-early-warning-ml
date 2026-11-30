@@ -1,116 +1,98 @@
-# src/seed_db.py
-import os
-import glob
-import pandas as pd
+"""Load the raw PhysioNet .psv patient files into a SQLite warehouse.
+
+Each .psv file holds one ICU stay, one row per hour. This script stacks them
+into a single `icu_vitals` table, adds a patient id, an hour index and the
+source hospital (cohort A = Beth Israel Deaconess, cohort B = Emory), and
+builds the indexes the window-function feature view relies on.
+
+Usage:
+    python src/seed_db.py
+"""
+
 import sqlite3
+import sys
+from pathlib import Path
 
-# Define relative paths matching our folder layout
-RAW_DATA_DIR = os.path.join("data", "raw")
-DB_PATH = os.path.join("data", "sepsis_hospital.db")
+import pandas as pd
 
-def create_database():
-    print("Initializing local database setup...")
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    
-    # Complete, production-grade schema layout matching all 40+ raw clinical columns
-    cursor.execute("""
-    CREATE TABLE IF NOT EXISTS icu_vitals (
-        patient_id TEXT,
-        hour_idx INT,
-        HR REAL,
-        O2Sat REAL,
-        Temp REAL,
-        SBP REAL,
-        MAP REAL,
-        DBP REAL,
-        Resp REAL,
-        EtCO2 REAL,
-        BaseExcess REAL,
-        HCO3 REAL,
-        FiO2 REAL,
-        pH REAL,
-        PaCO2 REAL,
-        SaO2 REAL,
-        AST REAL,
-        BUN REAL,
-        Alkalinephos REAL,
-        Calcium REAL,
-        Chloride REAL,
-        Creatinine REAL,
-        Bilirubin_direct REAL,
-        Glucose REAL,
-        Lactate REAL,
-        Magnesium REAL,
-        Phosphate REAL,
-        Potassium REAL,
-        Bilirubin_total REAL,
-        Hct REAL,
-        Hgb REAL,
-        PTT REAL,
-        WBC REAL,
-        Fibrinogen REAL,
-        Platelets REAL,
-        Age REAL,
-        Gender INT,
-        Unit1 REAL,
-        Unit2 REAL,
-        HospAdmTime REAL,
-        ICULOS INT,
-        SepsisLabel INT,
-        TroponinI REAL,  
-        PaO2 REAL        
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from config import DB_PATH, LABEL, RAW_COLUMNS, RAW_DATA_DIR  # noqa: E402
+
+CHUNK_SIZE = 500  # patient files per database write
+
+
+def cohort_from_patient_id(patient_id: str) -> str:
+    """PhysioNet training set A ids start with p0, set B ids with p1."""
+    return "A" if patient_id.startswith("p0") else "B"
+
+
+def create_schema(conn: sqlite3.Connection) -> None:
+    columns_sql = ",\n        ".join(
+        f"{col} {'INTEGER' if col in ('Gender', 'ICULOS', LABEL) else 'REAL'}"
+        for col in RAW_COLUMNS
+    )
+    conn.executescript(f"""
+    DROP VIEW IF EXISTS v_engineered_icu_vitals;
+    DROP TABLE IF EXISTS icu_vitals;
+    CREATE TABLE icu_vitals (
+        patient_id TEXT NOT NULL,
+        cohort TEXT NOT NULL,
+        hour_idx INTEGER NOT NULL,
+        {columns_sql},
+        PRIMARY KEY (patient_id, hour_idx)
     );
     """)
     conn.commit()
-    return conn
 
-def seed_data(conn):
-    # Match any .psv file inside data/raw/
-    psv_files = glob.glob(os.path.join(RAW_DATA_DIR, "*.psv"))
-    total_files = len(psv_files)
-    
-    if total_files == 0:
-        print(f"Error: No .psv files found in '{RAW_DATA_DIR}'.")
-        print("Ensure your downloaded training files are unzipped inside 'data/raw/'.")
-        return
-        
-    print(f"Found {total_files} patient files. Commencing relational ingestion...")
-    
-    chunk_size = 500
-    records_buffer = []
-    
-    for idx, file_path in enumerate(psv_files):
-        # Isolate file names to create clean string tracking indices
-        patient_id = os.path.basename(file_path).replace(".psv", "")
-        
-        # Read the individual pipe-separated patient file
-        df_patient = pd.read_csv(file_path, sep="|")
-        
-        # Track the time series index cleanly
-        df_patient.insert(0, 'patient_id', patient_id)
-        df_patient.insert(1, 'hour_idx', range(len(df_patient)))
-        
-        records_buffer.append(df_patient)
-        
-        # Flush the accumulated rows into the DB to keep memory footprints low
-        if (idx + 1) % chunk_size == 0 or (idx + 1) == total_files:
-            combined_df = pd.concat(records_buffer, ignore_index=True)
-            combined_df.to_sql("icu_vitals", conn, if_exists="append", index=False)
-            records_buffer = []
-            print(f" Processed tracking: {idx + 1}/{total_files} patient files securely migrated.")
 
-    print("Database completely seeded and optimized!")
+def read_patient_file(path: Path) -> pd.DataFrame:
+    df = pd.read_csv(path, sep="|")
+    missing = set(RAW_COLUMNS) - set(df.columns)
+    if missing:
+        raise ValueError(f"{path.name} is missing columns: {sorted(missing)}")
+    patient_id = path.stem
+    df = df[RAW_COLUMNS]
+    df.insert(0, "patient_id", patient_id)
+    df.insert(1, "cohort", cohort_from_patient_id(patient_id))
+    df.insert(2, "hour_idx", range(len(df)))
+    return df
+
+
+def seed(raw_dir: Path = RAW_DATA_DIR, db_path: Path = DB_PATH) -> int:
+    files = sorted(Path(raw_dir).glob("*.psv"))
+    if not files:
+        raise FileNotFoundError(
+            f"No .psv files found in '{raw_dir}'. "
+            "Run scripts/download_data.sh or copy the PhysioNet files there."
+        )
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    create_schema(conn)
+
+    print(f"Found {len(files):,} patient files. Loading into {db_path.name}...")
+    buffer = []
+    for i, path in enumerate(files, start=1):
+        buffer.append(read_patient_file(path))
+        if i % CHUNK_SIZE == 0 or i == len(files):
+            pd.concat(buffer, ignore_index=True).to_sql(
+                "icu_vitals", conn, if_exists="append", index=False
+            )
+            buffer = []
+            print(f"  loaded {i:,}/{len(files):,} files")
+
+    conn.executescript("""
+    CREATE INDEX IF NOT EXISTS ix_vitals_label ON icu_vitals (SepsisLabel);
+    CREATE INDEX IF NOT EXISTS ix_vitals_cohort ON icu_vitals (cohort);
+    ANALYZE;
+    """)
+    rows, patients = conn.execute(
+        "SELECT COUNT(*), COUNT(DISTINCT patient_id) FROM icu_vitals"
+    ).fetchone()
+    conn.close()
+    print(f"Done: {rows:,} patient-hours from {patients:,} ICU stays.")
+    return rows
+
 
 if __name__ == "__main__":
-    # Make sure old broken database is dropped before starting
-    if os.path.exists(DB_PATH):
-        try:
-            os.remove(DB_PATH)
-            print("Removed old database to clear structural schema mismatch.")
-        except Exception as e:
-            print(f"Could not delete database automatically: {e}. Please manually clear it.")
-            
-    connection = create_database()
-    seed_data(connection)
-    connection.close()
+    seed()

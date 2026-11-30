@@ -1,290 +1,212 @@
-"""
-Sepsis Early Warning Model Training Pipeline.
+"""Train, compare and evaluate the sepsis early-warning models.
 
-This module orchestrates data ingestion from SQLite, clinical time-series
-imputation, patient-stratified dataset splitting, imbalanced class remediation,
-multi-model training (Logistic Regression, Random Forest, PyTorch MLP), feature
-importance analysis, and model serialization for deployment.
+Steps
+1. Load the SQL feature view and carry readings forward per patient.
+2. Split ICU stays into train / validation / test by patient.
+3. Fill remaining gaps with medians learned from training patients only.
+4. Fit four models; choose each model's alert threshold on validation
+   patients by maximising the PhysioNet utility score.
+5. Score every model once on the held-out test patients.
+6. Cross-hospital check: train on one hospital, test on the other.
+7. Save the best model, metrics and figures.
+
+Usage:
+    python src/train_models.py                 # default: class weighting
+    python src/train_models.py --resample smoteenn
+    python src/train_models.py --fast          # smaller models, for a quick run
 """
 
-import os
-import sqlite3
-import pandas as pd
-import numpy as np
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
 import joblib
-import torch
-import torch.nn as nn
-import torch.optim as optim
-from torch.utils.data import DataLoader, TensorDataset
+import numpy as np
+import pandas as pd
+from sklearn.metrics import average_precision_score
 
-from sklearn.model_selection import train_test_split
-from sklearn.linear_model import LogisticRegression
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.preprocessing import StandardScaler
-from sklearn.metrics import (
-    recall_score, 
-    precision_score, 
-    f1_score, 
-    precision_recall_curve, 
-    auc
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from config import FIGURE_DIR, LABEL, MODEL_DIR, RANDOM_STATE, REPORT_DIR  # noqa: E402
+from evaluate import choose_threshold, evaluate  # noqa: E402
+from models import MODEL_BUILDERS  # noqa: E402
+from preprocess import (  # noqa: E402
+    MedianImputer,
+    forward_fill,
+    load_feature_view,
+    split_patients,
+    split_train_val,
+    to_xy,
 )
-from imblearn.combine import SMOTEENN
+import report  # noqa: E402
 
-# Configuration Constants
-DB_PATH = os.path.join("data", "sepsis_hospital.db")
-MODEL_DIR = "app"
-RANDOM_STATE = 42
-
-# Reproducibility Seeds
-torch.manual_seed(RANDOM_STATE)
-np.random.seed(RANDOM_STATE)
+HEADLINE_METRICS = [
+    "auroc", "auprc", "utility", "patient_sensitivity", "patient_specificity",
+    "median_lead_hours", "hour_ppv", "threshold",
+]
 
 
-class SepsisMLP(nn.Module):
-    """
-    Multi-Layer Perceptron (MLP) for continuous sepsis probability estimation.
-    
-    Includes dense linear transformations, ReLU activations, dropout layers 
-    for regularization against clinical noise, and a sigmoid output unit.
-    """
-    def __init__(self, input_dim: int):
-        super(SepsisMLP, self).__init__()
-        self.network = nn.Sequential(
-            nn.Linear(input_dim, 64),
-            nn.ReLU(),
-            nn.Dropout(p=0.3),
-            nn.Linear(64, 32),
-            nn.ReLU(),
-            nn.Dropout(p=0.2),
-            nn.Linear(32, 1),
-            nn.Sigmoid()
+def resample(X, y, method: str):
+    if method == "none":
+        return X, y
+    try:
+        from imblearn.combine import SMOTEENN
+    except ImportError as exc:
+        raise SystemExit("--resample smoteenn needs imbalanced-learn: pip install imbalanced-learn") from exc
+    print("  resampling training rows with SMOTE-ENN (can be slow on the full dataset)...")
+    X_res, y_res = SMOTEENN(random_state=RANDOM_STATE).fit_resample(X, y)
+    print(f"  resampled to {len(y_res):,} rows ({int(y_res.sum()):,} positive)")
+    return X_res, y_res
+
+
+def fit_and_score(name, builder, train, val, test, features, imputer, method="none", fast=False):
+    X_tr, y_tr = to_xy(train, features)
+    X_tr, y_tr = resample(imputer.transform(X_tr), y_tr, method)
+    model = builder()
+    if fast and hasattr(model, "n_estimators"):
+        model.set_params(n_estimators=60)
+    t0 = time.time()
+    model.fit(X_tr, y_tr)
+    seconds = time.time() - t0
+
+    def predict(frame):
+        X, _ = to_xy(frame, features)
+        return frame[["patient_id", "cohort", "hour_idx", LABEL]].assign(
+            prob=model.predict_proba(imputer.transform(X))[:, 1]
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.network(x)
-
-
-def load_data_from_sql(db_path: str = DB_PATH) -> pd.DataFrame:
-    """
-    Connects to SQLite database and extracts the engineered clinical view.
-    
-    Args:
-        db_path (str): Filepath to local SQLite database.
-        
-    Returns:
-        pd.DataFrame: Raw clinical feature dataset.
-    """
-    if not os.path.exists(db_path):
-        raise FileNotFoundError(
-            f"Database not found at '{db_path}'. Ensure database seed and feature generation scripts have executed."
-        )
-
-    print("[INFO] Connecting to SQLite database...")
-    conn = sqlite3.connect(db_path)
-    query = "SELECT * FROM v_engineered_icu_vitals;"
-    df = pd.read_sql_query(query, conn)
-    conn.close()
-
-    print(f"[INFO] Data Ingestion Complete: {len(df):,} records loaded across {df['patient_id'].nunique():,} unique patients.\n")
-    return df
-
-
-def clean_and_impute_data(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Executes clinical time-series imputation pipeline:
-    1. Patient-restricted 4-hour forward-fill to prevent data leakage across timelines.
-    2. Population median fill for remaining structural missing values.
-    """
-    print("-" * 80)
-    print("CLINICAL DATA PREPROCESSING AND IMPUTATION")
-    print("-" * 80)
-    
-    df = df.sort_values(by=['patient_id', 'hour_idx']).reset_index(drop=True)
-    non_impute_cols = ['patient_id', 'hour_idx', 'SepsisLabel']
-    feature_cols = [c for c in df.columns if c not in non_impute_cols]
-
-    print("[INFO] Applying 4-hour patient-bounded forward-fill (ffill)...")
-    df[feature_cols] = df.groupby('patient_id')[feature_cols].transform(lambda x: x.ffill(limit=4))
-
-    print("[INFO] Executing population median imputation for remaining missing entries...")
-    df[feature_cols] = df[feature_cols].fillna(df[feature_cols].median())
-    
-    null_count = df[feature_cols].isnull().sum().sum()
-    print(f"[SUCCESS] Imputation complete. Total remaining feature null values: {null_count}\n")
-    return df
-
-
-def patient_stratified_split(df: pd.DataFrame, test_size: float = 0.20, random_state: int = RANDOM_STATE):
-    """
-    Splits data at the unique patient level to prevent temporal data leakage 
-    between training and evaluation cohorts.
-    """
-    print("-" * 80)
-    print("PATIENT-STRATIFIED TRAIN/TEST SPLIT")
-    print("-" * 80)
-    
-    unique_patients = df['patient_id'].unique()
-    train_patients, test_patients = train_test_split(
-        unique_patients, 
-        test_size=test_size, 
-        random_state=random_state
+    val_pred = predict(val)
+    threshold = choose_threshold(val_pred)
+    test_pred = predict(test)
+    metrics = evaluate(test_pred, threshold)
+    metrics["train_seconds"] = round(seconds, 1)
+    backend = getattr(model, "backend", None)
+    if backend:
+        metrics["backend"] = backend
+    print(
+        f"  {name:<22} AUROC {metrics['auroc']:.3f} | AUPRC {metrics['auprc']:.3f} | "
+        f"utility {metrics['utility']:.3f} | patient sens {metrics['patient_sensitivity']:.2f} "
+        f"spec {metrics['patient_specificity']:.2f} | {seconds:.0f}s"
     )
-
-    train_mask = df['patient_id'].isin(train_patients)
-    test_mask = df['patient_id'].isin(test_patients)
-
-    metadata_cols = ['patient_id', 'hour_idx', 'SepsisLabel']
-    X_train = df.loc[train_mask].drop(columns=metadata_cols)
-    X_test  = df.loc[test_mask].drop(columns=metadata_cols)
-    y_train = df.loc[train_mask, 'SepsisLabel']
-    y_test  = df.loc[test_mask, 'SepsisLabel']
-
-    print(f"[INFO] Unique Patient Distribution: {len(train_patients):,} Train | {len(test_patients):,} Test (Held-Out)")
-    print(f"[INFO] Row Distribution: X_train = {X_train.shape[0]:,} rows | X_test = {X_test.shape[0]:,} rows\n")
-    return X_train, X_test, y_train, y_test
+    return model, test_pred, metrics
 
 
-def remediate_imbalance_smoteenn(X_train: pd.DataFrame, y_train: pd.Series, random_state: int = RANDOM_STATE):
-    """
-    Applies SMOTE-ENN (Synthetic Minority Over-sampling Technique + Edited Nearest Neighbors)
-    strictly to the training split to balance target classes while filtering noisy boundary samples.
-    """
-    print("-" * 80)
-    print("CLASS IMBALANCE REMEDIATION (SMOTE-ENN)")
-    print("-" * 80)
-    
-    print("[INFO] Executing SMOTE-ENN resampling on training split...")
-    smote_enn = SMOTEENN(random_state=random_state)
-    X_resampled, y_resampled = smote_enn.fit_resample(X_train, y_train)
-    
-    counts = pd.Series(y_resampled).value_counts()
-    print(f"[SUCCESS] Resampling Complete: Negative Class (0) = {counts.get(0, 0):,} | Positive Class (1) = {counts.get(1, 0):,}\n")
-    return X_resampled, y_resampled
+def cross_hospital(df, builder, features, fast=False):
+    """Train on one hospital's patients and test on the other hospital."""
+    results = {}
+    for src, dst in [("A", "B"), ("B", "A")]:
+        source, target = df[df.cohort == src], df[df.cohort == dst]
+        if source.groupby("patient_id")[LABEL].max().sum() < 5 or target[LABEL].sum() == 0:
+            continue
+        train, val = split_train_val(source, val_size=0.2)
+        imputer = MedianImputer().fit(to_xy(train, features)[0])
+        _, _, m = fit_and_score(
+            f"Train {src} -> test {dst}", builder, train, val, target.reset_index(drop=True),
+            features, imputer, fast=fast,
+        )
+        results[f"{src}->{dst}"] = {k: m[k] for k in HEADLINE_METRICS}
+    return results
 
 
-def train_all_models(X_train_resampled: pd.DataFrame, y_train_resampled: pd.Series, X_test: pd.DataFrame):
-    """
-    Trains Penalized Logistic Regression, Random Forest Classifier, and PyTorch Deep MLP.
-    """
-    print("-" * 80)
-    print("MODEL TRAINING PHASE")
-    print("-" * 80)
-    
-    scaler = StandardScaler()
-    X_train_scaled = scaler.fit_transform(X_train_resampled)
-    X_test_scaled  = scaler.transform(X_test)
+def main(args):
+    MODEL_DIR.mkdir(exist_ok=True)
+    FIGURE_DIR.mkdir(parents=True, exist_ok=True)
 
-    print("[INFO] [1/3] Fitting Penalized Logistic Regression baseline...")
-    lr_model = LogisticRegression(max_iter=1000, random_state=RANDOM_STATE, n_jobs=-1)
-    lr_model.fit(X_train_scaled, y_train_resampled)
+    print("1. Loading features")
+    df = forward_fill(load_feature_view())
 
-    print("[INFO] [2/3] Fitting Random Forest Classifier ensemble...")
-    rf_model = RandomForestClassifier(n_estimators=100, max_depth=15, random_state=RANDOM_STATE, n_jobs=-1)
-    rf_model.fit(X_train_resampled, y_train_resampled)
+    print("2. Splitting by patient")
+    split = split_patients(df)
+    features = split.features
+    imputer = MedianImputer().fit(to_xy(split.train, features)[0])
 
-    print("[INFO] [3/3] Training PyTorch Deep Neural Network...")
-    X_tensor = torch.tensor(X_train_scaled, dtype=torch.float32)
-    y_tensor = torch.tensor(y_train_resampled.values, dtype=torch.float32).unsqueeze(1)
-    
-    dataset = TensorDataset(X_tensor, y_tensor)
-    dataloader = DataLoader(dataset, batch_size=256, shuffle=True)
-    
-    nn_model = SepsisMLP(X_train_scaled.shape[1])
-    criterion = nn.BCELoss()
-    optimizer = optim.Adam(nn_model.parameters(), lr=0.001)
+    print(f"3. Training models ({len(features)} features, resample={args.resample})")
+    fitted, preds, metrics = {}, {}, {}
+    for name, builder in MODEL_BUILDERS.items():
+        fitted[name], preds[name], metrics[name] = fit_and_score(
+            name, builder, split.train, split.val, split.test, features, imputer,
+            method=args.resample, fast=args.fast,
+        )
 
-    nn_model.train()
-    for epoch in range(1, 11):
-        for batch_X, batch_y in dataloader:
-            optimizer.zero_grad()
-            loss = criterion(nn_model(batch_X), batch_y)
-            loss.backward()
-            optimizer.step()
+    # Choosing the model by its test score would leak test information into
+    # the choice, so the deployed model is picked on validation AUPRC.
+    val_auprc = {}
+    for name, model in fitted.items():
+        X_val, y_val = to_xy(split.val, features)
+        val_auprc[name] = average_precision_score(y_val, model.predict_proba(imputer.transform(X_val))[:, 1])
+    best_name = max(val_auprc, key=val_auprc.get)
+    print(f"\n   Selected on validation AUPRC: {best_name}")
 
-    print("[SUCCESS] Model training complete across all architectures.\n")
-    return lr_model, rf_model, nn_model, scaler, X_test_scaled
+    print("4. Results by hospital for the selected model")
+    by_cohort = {}
+    for cohort, part in preds[best_name].groupby("cohort"):
+        m = evaluate(part.reset_index(drop=True), metrics[best_name]["threshold"])
+        by_cohort[cohort] = {k: m[k] for k in HEADLINE_METRICS}
+        print(f"   cohort {cohort}: AUROC {m['auroc']:.3f} | AUPRC {m['auprc']:.3f} | utility {m['utility']:.3f}")
+
+    cross = {}
+    if not args.skip_cross_site and df.cohort.nunique() == 2:
+        print("5. Cross-hospital validation")
+        cross = cross_hospital(df, MODEL_BUILDERS[best_name], features, fast=args.fast)
+
+    print("6. Feature importance")
+    importance = report.permutation_importance_table(
+        fitted[best_name], imputer, split.test, features
+    )
+    print(importance.head(10).to_string(index=False))
+
+    print("7. Saving model, metrics and figures")
+    joblib.dump(
+        {
+            "model": fitted[best_name],
+            "model_name": best_name,
+            "imputer": imputer,
+            "features": features,
+            "threshold": metrics[best_name]["threshold"],
+        },
+        MODEL_DIR / "sepsis_model.joblib",
+    )
+    summary = {
+        "dataset": {
+            "patients": int(df.patient_id.nunique()),
+            "patient_hours": int(len(df)),
+            "septic_patients": int(df.groupby("patient_id")[LABEL].max().sum()),
+            "septic_hour_rate": float(df[LABEL].mean()),
+            "cohorts": df.groupby("cohort").patient_id.nunique().to_dict(),
+            "features": len(features),
+            "split_patients": {
+                "train": int(split.train.patient_id.nunique()),
+                "val": int(split.val.patient_id.nunique()),
+                "test": int(split.test.patient_id.nunique()),
+            },
+        },
+        "resampling": args.resample,
+        "selected_model": best_name,
+        "validation_auprc": val_auprc,
+        "test_metrics": {
+            n: {k: v for k, v in m.items() if not k.startswith("_")} for n, m in metrics.items()
+        },
+        "selected_model_by_cohort": by_cohort,
+        "cross_hospital": cross,
+        "top_features": importance.head(15).to_dict(orient="records"),
+    }
+    (REPORT_DIR / "metrics.json").write_text(json.dumps(summary, indent=2, default=float))
+    pd.concat([p.assign(model=n) for n, p in preds.items()]).to_csv(
+        MODEL_DIR / "test_predictions.csv.gz", index=False
+    )
+    report.make_figures(preds, metrics, best_name, importance, FIGURE_DIR)
+    report.write_results_markdown(summary, REPORT_DIR / "RESULTS.md")
+    print(f"\nDone. Model -> {MODEL_DIR / 'sepsis_model.joblib'} | report -> {REPORT_DIR / 'RESULTS.md'}")
 
 
-def analyze_feature_importance(rf_model: RandomForestClassifier, feature_names: list) -> pd.DataFrame:
-    """
-    Extracts and displays Gini feature importances to assess predictive signal.
-    """
-    print("-" * 80)
-    print("FEATURE IMPORTANCE & INTERPRETABILITY ANALYSIS")
-    print("-" * 80)
-
-    importances = rf_model.feature_importances_
-    importance_df = pd.DataFrame({
-        'Feature': feature_names,
-        'Importance': importances
-    }).sort_values(by='Importance', ascending=False).reset_index(drop=True)
-
-    print("Top 10 Predictive Features Identified by Random Forest:")
-    print(importance_df.head(10).to_string(index=False))
-
-    engineered = ['hr_volatility_3h', 'temp_trend_4h', 'shock_index']
-    print("\nCustom SQL-Engineered Feature Rankings:")
-    for feat in engineered:
-        if feat in importance_df['Feature'].values:
-            rank = importance_df[importance_df['Feature'] == feat].index[0] + 1
-            score = importance_df.loc[importance_df['Feature'] == feat, 'Importance'].values[0]
-            print(f"  * {feat:<20} | Rank: #{rank:<2} | Importance Score: {score:.4f}")
-
-    print("\n[SUCCESS] Feature importance analysis completed.\n")
-    return importance_df
-
-
-def serialize_pipeline(rf_model, lr_model, nn_model, scaler, feature_names: list, model_dir: str = MODEL_DIR):
-    """
-    Serializes trained model objects, scaling artifacts, and metadata to disk.
-    """
-    print("-" * 80)
-    print("PIPELINE SERIALIZATION & ARTIFACT EXPORT")
-    print("-" * 80)
-
-    os.makedirs(model_dir, exist_ok=True)
-
-    rf_path = os.path.join(model_dir, 'sepsis_model.pkl')
-    joblib.dump(rf_model, rf_path)
-    print(f"[INFO] Exported Random Forest Model: '{rf_path}'")
-
-    scaler_path = os.path.join(model_dir, 'scaler.pkl')
-    joblib.dump(scaler, scaler_path)
-    print(f"[INFO] Exported StandardScaler:     '{scaler_path}'")
-
-    features_path = os.path.join(model_dir, 'feature_names.pkl')
-    joblib.dump(list(feature_names), features_path)
-    print(f"[INFO] Exported Feature Metadata:   '{features_path}'")
-
-    nn_path = os.path.join(model_dir, 'sepsis_nn.pth')
-    torch.save(nn_model.state_dict(), nn_path)
-    print(f"[INFO] Exported PyTorch Weights:    '{nn_path}'")
-
-    print("\n[SUCCESS] All pipeline deployment artifacts successfully saved to 'app/' directory.\n")
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--resample", choices=["none", "smoteenn"], default="none")
+    p.add_argument("--fast", action="store_true", help="fewer trees, for a quick run")
+    p.add_argument("--skip-cross-site", action="store_true")
+    return p.parse_args(argv)
 
 
 if __name__ == "__main__":
-    # Data Extraction & Imputation
-    raw_df = load_data_from_sql()
-    clean_df = clean_and_impute_data(raw_df)
-
-    # Feature Metadata Isolation
-    metadata_cols = ['patient_id', 'hour_idx', 'SepsisLabel']
-    feature_names = [c for c in clean_df.columns if c not in metadata_cols]
-    
-    # Patient-Stratified Splitting
-    X_train, X_test, y_train, y_test = patient_stratified_split(clean_df)
-
-    # Training Resampling (SMOTE-ENN)
-    X_train_resampled, y_train_resampled = remediate_imbalance_smoteenn(X_train, y_train)
-
-    # Model Training
-    lr_model, rf_model, nn_model, scaler, X_test_scaled = train_all_models(
-        X_train_resampled, y_train_resampled, X_test
-    )
-
-    # Interpretability Analysis
-    importance_df = analyze_feature_importance(rf_model, feature_names)
-
-    # Artifact Serialization
-    serialize_pipeline(rf_model, lr_model, nn_model, scaler, feature_names)
+    main(parse_args())
