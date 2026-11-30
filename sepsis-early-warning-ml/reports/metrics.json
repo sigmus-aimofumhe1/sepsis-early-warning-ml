@@ -1,0 +1,211 @@
+{
+  "dataset": {
+    "patients": 40336,
+    "patient_hours": 1552210,
+    "septic_patients": 2932,
+    "septic_hour_rate": 0.01798467990800214,
+    "cohorts": {
+      "A": 20336,
+      "B": 20000
+    },
+    "features": 73,
+    "split_patients": {
+      "train": 26217,
+      "val": 6051,
+      "test": 8068
+    }
+  },
+  "resampling": "none",
+  "selected_model": "Random Forest",
+  "validation_auprc": {
+    "Logistic Regression": 0.06964323339787411,
+    "Random Forest": 0.09823484268137167,
+    "Gradient Boosting": 0.09513274267067086,
+    "Neural Network (MLP)": 0.04967052208313319
+  },
+  "test_metrics": {
+    "Logistic Regression": {
+      "threshold": 0.5787599295377732,
+      "auroc": 0.7749713504268174,
+      "auprc": 0.08098195577663032,
+      "prevalence": 0.01782012361447175,
+      "brier": 0.1841932088136673,
+      "hour_sensitivity": 0.5305240410588871,
+      "hour_ppv": 0.060542540073982735,
+      "hour_f1": 0.10868241934591334,
+      "hour_specificity": 0.8506376179911848,
+      "utility": 0.3035397600644886,
+      "patients": 8068,
+      "septic_patients": 586,
+      "patient_sensitivity": 0.7389078498293515,
+      "patient_specificity": 0.648757016840417,
+      "median_lead_hours": 12.0,
+      "detected_6h_early_pct": 0.49658703071672355,
+      "train_seconds": 6.3
+    },
+    "Random Forest": {
+      "threshold": 0.2119612186531913,
+      "auroc": 0.8114112001814534,
+      "auprc": 0.08722662430144609,
+      "prevalence": 0.01782012361447175,
+      "brier": 0.03684169259134539,
+      "hour_sensitivity": 0.5850891410048622,
+      "hour_ppv": 0.0631474606907543,
+      "hour_f1": 0.11399200056136412,
+      "hour_specificity": 0.8425085195434897,
+      "utility": 0.336501849305325,
+      "patients": 8068,
+      "septic_patients": 586,
+      "patient_sensitivity": 0.8447098976109215,
+      "patient_specificity": 0.2802726543704892,
+      "median_lead_hours": 12.0,
+      "detected_6h_early_pct": 0.7320819112627986,
+      "train_seconds": 98.9
+    },
+    "Gradient Boosting": {
+      "threshold": 0.43300670780917233,
+      "auroc": 0.8180090411256663,
+      "auprc": 0.09573070131263012,
+      "prevalence": 0.01782012361447175,
+      "brier": 0.107048208226184,
+      "hour_sensitivity": 0.6542409508373852,
+      "hour_ppv": 0.05990304709141274,
+      "hour_f1": 0.10975665020165859,
+      "hour_specificity": 0.8137136061112,
+      "utility": 0.3587877566503864,
+      "patients": 8068,
+      "septic_patients": 586,
+      "patient_sensitivity": 0.8447098976109215,
+      "patient_specificity": 0.4897086340550655,
+      "median_lead_hours": 12.0,
+      "detected_6h_early_pct": 0.6860068259385665,
+      "train_seconds": 89.6
+    },
+    "Neural Network (MLP)": {
+      "threshold": 0.5778773275017738,
+      "auroc": 0.6803865923080074,
+      "auprc": 0.04761013124511691,
+      "prevalence": 0.01782012361447175,
+      "brier": 0.1036698967218399,
+      "hour_sensitivity": 0.34359805510534847,
+      "hour_ppv": 0.05514769639863576,
+      "hour_f1": 0.09504121939677716,
+      "hour_specificity": 0.89319122658555,
+      "utility": 0.17558264972260418,
+      "patients": 8068,
+      "septic_patients": 586,
+      "patient_sensitivity": 0.6791808873720137,
+      "patient_specificity": 0.45709703287890935,
+      "median_lead_hours": 9.0,
+      "detected_6h_early_pct": 0.447098976109215,
+      "train_seconds": 56.1,
+      "backend": "scikit-learn"
+    }
+  },
+  "selected_model_by_cohort": {
+    "A": {
+      "auroc": 0.8000689959566439,
+      "auprc": 0.09523249599804756,
+      "utility": 0.3609647513757374,
+      "patient_sensitivity": 0.8583815028901735,
+      "patient_specificity": 0.2959375840731773,
+      "median_lead_hours": 12.0,
+      "hour_ppv": 0.06579634464751959,
+      "threshold": 0.2119612186531913
+    },
+    "B": {
+      "auroc": 0.8199418941565008,
+      "auprc": 0.07664396094209788,
+      "utility": 0.3001429476693635,
+      "patient_sensitivity": 0.825,
+      "patient_specificity": 0.26480743691899067,
+      "median_lead_hours": 10.0,
+      "hour_ppv": 0.059247513334294365,
+      "threshold": 0.2119612186531913
+    }
+  },
+  "cross_hospital": {
+    "A->B": {
+      "auroc": 0.7846238330762545,
+      "auprc": 0.05601695898640596,
+      "utility": 0.2257540546340866,
+      "patient_sensitivity": 0.7915936952714536,
+      "patient_specificity": 0.2635486265775798,
+      "median_lead_hours": 11.0,
+      "hour_ppv": 0.04732212266273884,
+      "threshold": 0.19133695033438652
+    },
+    "B->A": {
+      "auroc": 0.7565818409630564,
+      "auprc": 0.06249281249615097,
+      "utility": 0.3061889654252532,
+      "patient_sensitivity": 0.8296089385474861,
+      "patient_specificity": 0.28588374851720044,
+      "median_lead_hours": 12.0,
+      "hour_ppv": 0.06070681996341782,
+      "threshold": 0.22494439747738748
+    }
+  },
+  "top_features": [
+    {
+      "feature": "ICULOS",
+      "importance": 0.04990849759735819
+    },
+    {
+      "feature": "Temp",
+      "importance": 0.006148735387445041
+    },
+    {
+      "feature": "temp_max_6h",
+      "importance": 0.004366520903799455
+    },
+    {
+      "feature": "temp_mean_6h",
+      "importance": 0.00390146171168243
+    },
+    {
+      "feature": "HospAdmTime",
+      "importance": 0.003738482701796164
+    },
+    {
+      "feature": "FiO2",
+      "importance": 0.002823683381370868
+    },
+    {
+      "feature": "lactate_draws_24h",
+      "importance": 0.0020568257166276305
+    },
+    {
+      "feature": "resp_mean_6h",
+      "importance": 0.0012583117154979413
+    },
+    {
+      "feature": "PaCO2",
+      "importance": 0.000909826445723271
+    },
+    {
+      "feature": "Resp",
+      "importance": 0.0008938328649648516
+    },
+    {
+      "feature": "hr_max_6h",
+      "importance": 0.0007097317185596244
+    },
+    {
+      "feature": "shock_index",
+      "importance": 0.0004899993798490274
+    },
+    {
+      "feature": "o2sat_min_6h",
+      "importance": 0.0004844294473125936
+    },
+    {
+      "feature": "Age",
+      "importance": 0.0004600795824088964
+    },
+    {
+      "feature": "SaO2",
+      "importance": 0.0004505163278014414
+    }
+  ]
+}

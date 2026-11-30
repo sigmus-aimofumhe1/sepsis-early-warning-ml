@@ -1,0 +1,23 @@
+# Data: PhysioNet files and the SQLite warehouse are large; download them instead
+data/*
+!data/README.md
+
+# Trained model binaries (rebuild with src/train_models.py)
+models/
+*.pkl
+*.joblib
+*.pt
+*.pth
+*.h5
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Secrets and OS files
+.env
+.DS_Store
